@@ -16,6 +16,12 @@ const (
 
 const WindowSize = 16
 
+// DefaultMaxEntries is the default upper bound on the number of window
+// hashes retained by a Ledger. When the bound is reached, the oldest
+// retained window is evicted (FIFO). Detection is therefore best-effort
+// for very old sources.
+const DefaultMaxEntries = 65536
+
 type TaintLabel struct {
 	SourceToolCallID string
 	Sink             SinkType
@@ -24,20 +30,59 @@ type TaintLabel struct {
 }
 
 type Ledger struct {
-	mu      sync.RWMutex
-	windows map[uint64]string
+	mu         sync.RWMutex
+	maxEntries int
+	windows    map[uint64]string
+	// ring holds inserted hashes in FIFO order. It grows up to maxEntries,
+	// then wraps: next points at the oldest entry, which is evicted on insert.
+	ring []uint64
+	next int
 }
 
-func NewLedger() *Ledger {
-	return &Ledger{
-		windows: make(map[uint64]string),
+// Option configures a Ledger.
+type Option func(*Ledger)
+
+// WithMaxEntries sets the maximum number of retained window hashes.
+// Values <= 0 are ignored and DefaultMaxEntries is used.
+func WithMaxEntries(n int) Option {
+	return func(l *Ledger) {
+		if n > 0 {
+			l.maxEntries = n
+		}
 	}
+}
+
+func NewLedger(opts ...Option) *Ledger {
+	l := &Ledger{
+		maxEntries: DefaultMaxEntries,
+		windows:    make(map[uint64]string),
+	}
+	for _, opt := range opts {
+		opt(l)
+	}
+	return l
 }
 
 func hashWindow(b []byte) uint64 {
 	h := fnv.New64a()
 	_, _ = h.Write(b)
 	return h.Sum64()
+}
+
+// insertLocked adds a hash, evicting the oldest one if the bound is reached.
+// Caller must hold l.mu for writing.
+func (l *Ledger) insertLocked(h uint64, toolCallID string) {
+	if _, exists := l.windows[h]; exists {
+		return
+	}
+	if len(l.ring) < l.maxEntries {
+		l.ring = append(l.ring, h)
+	} else {
+		delete(l.windows, l.ring[l.next])
+		l.ring[l.next] = h
+		l.next = (l.next + 1) % l.maxEntries
+	}
+	l.windows[h] = toolCallID
 }
 
 func (l *Ledger) Observe(toolCallID string, output []byte) {
@@ -48,10 +93,7 @@ func (l *Ledger) Observe(toolCallID string, output []byte) {
 	defer l.mu.Unlock()
 
 	for i := 0; i <= len(output)-WindowSize; i++ {
-		h := hashWindow(output[i : i+WindowSize])
-		if _, exists := l.windows[h]; !exists {
-			l.windows[h] = toolCallID
-		}
+		l.insertLocked(hashWindow(output[i:i+WindowSize]), toolCallID)
 	}
 }
 
