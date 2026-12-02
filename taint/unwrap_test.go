@@ -19,6 +19,23 @@ func (w *mockWrapperTool) Unwrap() any {
 	return w.inner
 }
 
+// sliceTool is not comparable in Go. Its Unwrap returns a fresh sliceTool,
+// which the previous next == curr comparison would have panicked on.
+type sliceTool []int
+
+func (s sliceTool) Unwrap() any {
+	return sliceTool{1, 2, 3}
+}
+
+// structWithSlice is a non-comparable struct wrapper.
+type structWithSlice struct {
+	items []string
+}
+
+func (s structWithSlice) Unwrap() any {
+	return structWithSlice{items: []string{"x"}}
+}
+
 func TestUnwrapExtraTool_Direct(t *testing.T) {
 	base := &mockTool{name: "bash"}
 	got := UnwrapExtraTool(base)
@@ -35,6 +52,26 @@ func TestUnwrapExtraTool_Nested(t *testing.T) {
 	got := UnwrapExtraTool(outer)
 	if got != leaf {
 		t.Fatalf("expected deeply unwrapped leaf tool, got %+v", got)
+	}
+}
+
+func TestUnwrapExtraTool_UncomparableNoPanic(t *testing.T) {
+	cases := map[string]any{
+		"slice":  sliceTool{1},
+		"struct": structWithSlice{items: []string{"a"}},
+	}
+	for name, tool := range cases {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("UnwrapExtraTool panicked: %v", r)
+				}
+			}()
+			got := UnwrapExtraTool(tool)
+			if got == nil {
+				t.Fatalf("expected non-nil result")
+			}
+		})
 	}
 }
 
