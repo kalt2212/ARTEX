@@ -1,6 +1,7 @@
 package taint
 
 import (
+	"math/rand"
 	"testing"
 )
 
@@ -56,5 +57,47 @@ func TestLedger_WindowingAndThresholds(t *testing.T) {
 	labels := ledger.Check(SinkShell, []byte("short"))
 	if len(labels) != 0 {
 		t.Fatalf("expected 0 labels for sub-window size, got %d", len(labels))
+	}
+}
+
+func TestLedger_BoundedStress4MiB(t *testing.T) {
+	const maxEntries = 4096
+	ledger := NewLedger(WithMaxEntries(maxEntries))
+
+	payload := make([]byte, 4<<20)
+	rng := rand.New(rand.NewSource(1))
+	rng.Read(payload)
+
+	ledger.Observe("tool_big", payload)
+
+	ledger.mu.RLock()
+	entries := len(ledger.windows)
+	ringLen := len(ledger.ring)
+	ledger.mu.RUnlock()
+
+	if entries > maxEntries {
+		t.Fatalf("ledger holds %d entries, exceeds bound %d", entries, maxEntries)
+	}
+	if ringLen != entries {
+		t.Fatalf("ring/map out of sync: ring=%d map=%d", ringLen, entries)
+	}
+
+	// The most recent window must still be retained.
+	tail := payload[len(payload)-WindowSize:]
+	if labels := ledger.Check(SinkShell, tail); len(labels) != 1 {
+		t.Fatalf("expected most recent window to be retained, got %d labels", len(labels))
+	}
+}
+
+func TestLedger_DefaultBound(t *testing.T) {
+	ledger := NewLedger()
+	payload := make([]byte, 4<<20)
+	rng := rand.New(rand.NewSource(2))
+	rng.Read(payload)
+
+	ledger.Observe("tool_big", payload)
+
+	if n := len(ledger.windows); n > DefaultMaxEntries {
+		t.Fatalf("ledger holds %d entries, exceeds DefaultMaxEntries %d", n, DefaultMaxEntries)
 	}
 }
