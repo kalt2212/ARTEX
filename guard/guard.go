@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/taint"
 	"github.com/Autumn-27/norma/hook"
 )
 
@@ -40,6 +41,7 @@ type Guard struct {
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
 	targetOnly  bool                   // planner / main agent: built-in deny rules and target gate only, no user rules, no judge, no audit ring
 	gate        targetGate             // the target gate; nil without an interceptor
+	ledger      *taint.Ledger          // taint ledger of tool outputs (Observe/Check); nil on target-only guards
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -62,7 +64,7 @@ func NewTargetOnly(ic *intercept.Interceptor) *Guard {
 }
 
 func newGuard(ic *intercept.Interceptor) *Guard {
-	g := &Guard{attrib: map[string]int{}, interceptor: ic}
+	g := &Guard{attrib: map[string]int{}, interceptor: ic, ledger: taint.NewLedger()}
 	g.setGate(ic)
 	g.reg = hook.NewRegistry().
 		On(hook.PreToolUse, g.preToolUse).
@@ -152,6 +154,10 @@ func (g *Guard) gateScope(ctx context.Context) (intercept.TargetScope, bool) {
 // An ExecuteExtraTool call is decided on the tool it dispatches as well: the
 // hook never sees that tool's name, so the rules are evaluated on the inner
 // name and input, and the stricter of the wrapper and inner decisions applies.
+//
+// The taint check runs before the rules early return: an input of a sensitive
+// sink (shell, network, eval) that overlaps the output of an earlier tool call
+// is blocked.
 func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) hook.Result {
 	if g.targetOnly && g.interceptor != nil {
 		// The planner and the main agent run Bash too (#124, F11): the built-in
@@ -161,6 +167,11 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 			ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
 			return g.block(ev.ToolName, systemBlockMessage(dec.Message), cmd)
+		}
+	}
+	if sink, ok := taint.ClassifySink(ev.ToolName); ok && g.ledger != nil {
+		if labels := g.ledger.Check(sink, ev.Input); len(labels) > 0 {
+			return g.block(ev.ToolName, systemBlockMessage("input of "+ev.ToolName+" contains output of an earlier tool call (source "+labels[0].SourceToolCallID+")"), cmd)
 		}
 	}
 	scope, gated := g.gateScope(ctx)
@@ -386,11 +397,14 @@ var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit
 
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
-// of giving up at a WAF.
+// of giving up at a WAF. It also feeds every tool result into the taint ledger.
 func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	intercept.TouchStatefulHeartbeat(ctx)
 	if !ev.IsError {
 		intercept.RecordStatefulReadOnly(ctx, ev.ToolName, ev.Input, "", "")
+	}
+	if g.ledger != nil {
+		g.ledger.Observe(ev.ToolName, ev.Result)
 	}
 	if ev.ToolName != "Bash" {
 		return hook.Result{}
